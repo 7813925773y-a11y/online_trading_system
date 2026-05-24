@@ -1,0 +1,1001 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>4h Trading Desk</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+  <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+  <style>
+    .stage { display:inline-flex; align-items:center; gap:.35rem;
+             padding:.25rem .6rem; border-radius:.5rem;
+             font-size:.72rem; font-weight:500; }
+    .stage-idle    { background:#1f2937; color:#6b7280; }
+    .stage-running { background:#713f12; color:#fde68a; animation:pulse2 1s infinite; }
+    .stage-done    { background:#14532d; color:#86efac; }
+    .stage-error   { background:#7f1d1d; color:#fca5a5; }
+    @keyframes pulse2 { 0%,100%{opacity:1} 50%{opacity:.55} }
+
+    .chart-wrap { position:relative; width:100%; height:270px; }
+    .chart-canvas-overlay { position:absolute; top:0; left:0; pointer-events:none; }
+
+    pre { white-space:pre-wrap; word-break:break-word; }
+
+    .prose h2 { font-size:.95em; font-weight:700; margin:.75em 0 .2em; color:#f3f4f6; }
+    .prose h3 { font-size:.88em; font-weight:600; margin:.6em 0 .15em; color:#e5e7eb; }
+    .prose ul,.prose ol { padding-left:1.1em; color:#d1d5db; }
+    .prose li { margin:.1em 0; }
+    .prose p  { margin:.25em 0; color:#d1d5db; }
+    .prose strong { color:#f9fafb; }
+    .prose table { width:100%; border-collapse:collapse; margin:.3em 0; }
+    .prose th { background:#374151; color:#d1d5db; padding:3px 6px;
+                border:1px solid #4b5563; font-size:.78em; }
+    .prose td { color:#d1d5db; padding:3px 6px;
+                border:1px solid #374151; font-size:.78em; }
+
+    .badge-bull { background:#064e3b; color:#34d399; }
+    .badge-bear { background:#7f1d1d; color:#f87171; }
+    .badge-neut { background:#1f2937; color:#9ca3af; }
+
+    /* Signal terminal blink while waiting */
+    .sig-waiting .sig-dash { animation:blink 1.4s step-start infinite; }
+    @keyframes blink { 0%,100%{opacity:1} 50%{opacity:.25} }
+
+    details > summary { cursor:pointer; list-style:none; }
+    details > summary::-webkit-details-marker { display:none; }
+  </style>
+</head>
+<body class="bg-gray-950 text-gray-100 min-h-screen p-5 font-mono">
+
+  <!-- ── Controls ─────────────────────────────────────────────────────────── -->
+  <div class="flex flex-wrap gap-3 items-end mb-4">
+    <div>
+      <label class="text-xs text-gray-600 block mb-1 uppercase tracking-widest">Ticker</label>
+      <input id="ticker" type="text" value="NVDA" placeholder="NVDA"
+        class="bg-gray-900 border border-gray-700 rounded px-3 py-1.5 text-white w-24 uppercase text-sm" />
+    </div>
+    <div>
+      <label class="text-xs text-gray-600 block mb-1 uppercase tracking-widest">Date</label>
+      <input id="date" type="date"
+        class="bg-gray-900 border border-gray-700 rounded px-3 py-1.5 text-white text-sm" />
+    </div>
+    <button id="run-btn" onclick="startRun()"
+      class="bg-blue-700 hover:bg-blue-600 text-white font-bold px-6 py-1.5 rounded text-sm disabled:opacity-50">
+      Analyze
+    </button>
+    <span id="status" class="text-xs text-gray-500 self-center"></span>
+    <div class="ml-auto flex items-center gap-2">
+      <div id="health-dot" class="w-2 h-2 rounded-full bg-gray-700" title="LLM key status"></div>
+      <span class="text-xs text-gray-600">5 agents · 4h</span>
+    </div>
+  </div>
+
+  <!-- ── Pipeline strip ───────────────────────────────────────────────────── -->
+  <div class="flex flex-wrap items-center gap-2 mb-5">
+    <div id="stage-tv"       class="stage stage-idle">📡 TV Data</div>
+    <span class="text-gray-700 text-xs">→</span>
+    <div id="stage-options"  class="stage stage-idle">📊 Options</div>
+    <div id="stage-harmonic" class="stage stage-idle">🔷 Harmonic</div>
+    <div id="stage-smc"      class="stage stage-idle">🧠 SMC</div>
+    <span class="text-gray-700 text-xs">→</span>
+    <div id="stage-risk"     class="stage stage-idle">⚖️ Risk</div>
+    <span class="text-gray-700 text-xs">→</span>
+    <div id="stage-chief"    class="stage stage-idle">🎯 Chief</div>
+  </div>
+
+  <!-- ════════════════════════════════════════════════════════════════════════
+       SIGNAL TERMINAL — primary artifact, always visible
+       ════════════════════════════════════════════════════════════════════════ -->
+  <div id="sig-terminal" class="mb-5 bg-gray-900 border border-gray-800 rounded-xl overflow-hidden sig-waiting">
+
+    <!-- Terminal chrome bar -->
+    <div class="flex items-center justify-between px-4 py-2 bg-gray-800 border-b border-gray-700">
+      <div class="flex items-center gap-2">
+        <div id="sig-led" class="w-2 h-2 rounded-full bg-gray-600 transition-colors"></div>
+        <span class="text-xs text-gray-500 font-bold tracking-widest uppercase">Signal</span>
+      </div>
+      <div class="flex items-center gap-2">
+        <span id="sig-ticker-hdr" class="text-xs font-black text-gray-600">—</span>
+        <span class="text-xs text-gray-700">·</span>
+        <span class="text-xs text-gray-600">4h</span>
+        <span id="sig-price-hdr" class="text-xs text-gray-700 ml-1"></span>
+      </div>
+      <div class="flex gap-2">
+        <button id="copy-json-btn" onclick="copySignalJSON()"
+          class="text-xs bg-gray-700 hover:bg-gray-600 border border-gray-600 px-3 py-1 rounded disabled:opacity-30 disabled:cursor-not-allowed"
+          disabled title="Copy structured JSON signal">{ } JSON</button>
+        <button onclick="copyFinal()"
+          class="text-xs bg-gray-700 hover:bg-gray-600 border border-gray-600 px-3 py-1 rounded disabled:opacity-30 disabled:cursor-not-allowed"
+          id="copy-md-btn" disabled>.md</button>
+        <button onclick="downloadFinal()"
+          class="text-xs bg-gray-700 hover:bg-gray-600 border border-gray-600 px-3 py-1 rounded disabled:opacity-30 disabled:cursor-not-allowed"
+          id="dl-md-btn" disabled>↓</button>
+      </div>
+    </div>
+
+    <!-- Row 1: Direction block + Conviction/Trigger -->
+    <div class="flex divide-x divide-gray-800">
+
+      <!-- Direction block -->
+      <div id="sig-dir-block" class="flex-none flex flex-col items-center justify-center px-8 py-6 bg-gray-800 min-w-[140px] transition-colors">
+        <div id="sig-dir-icon" class="text-3xl font-black leading-none mb-2 text-gray-700 sig-dash">—</div>
+        <div id="sig-dir-label" class="text-xs font-bold text-gray-600 tracking-widest sig-dash">WAITING</div>
+        <div id="sig-mtf-label" class="text-xs text-gray-700 mt-1"></div>
+      </div>
+
+      <!-- Conviction + trigger -->
+      <div class="flex-1 px-5 py-4 flex flex-col justify-center gap-3">
+        <div class="flex items-center gap-3">
+          <span class="text-xs text-gray-600 w-20">Conviction</span>
+          <div id="sig-dots" class="flex gap-1.5">
+            <!-- filled by JS -->
+          </div>
+          <span id="sig-conv-text" class="text-xs text-gray-600 sig-dash">—</span>
+        </div>
+        <div class="flex items-start gap-2">
+          <span class="text-xs text-gray-600 w-20 flex-none">Trigger</span>
+          <span id="sig-trig-badge" class="px-2 py-0.5 rounded text-xs font-bold badge-neut flex-none sig-dash">—</span>
+          <span id="sig-trig-detail" class="text-xs text-gray-500 leading-tight min-w-0"></span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Row 2: Execution numbers -->
+    <div class="grid grid-cols-6 border-t border-gray-800 divide-x divide-gray-800">
+      <div class="p-3">
+        <div class="text-xs text-gray-600 mb-1.5 uppercase tracking-wider">Entry</div>
+        <div id="sig-entry" class="text-sm font-black text-white sig-dash">—</div>
+      </div>
+      <div class="p-3">
+        <div class="text-xs text-gray-600 mb-1.5 uppercase tracking-wider">Stop</div>
+        <div id="sig-stop" class="text-sm font-black text-red-400 sig-dash">—</div>
+      </div>
+      <div class="p-3">
+        <div class="text-xs text-gray-600 mb-1.5 uppercase tracking-wider">T1</div>
+        <div id="sig-t1" class="text-sm font-black text-green-400 sig-dash">—</div>
+      </div>
+      <div class="p-3">
+        <div class="text-xs text-gray-600 mb-1.5 uppercase tracking-wider">T2</div>
+        <div id="sig-t2" class="text-sm font-black text-green-300 sig-dash">—</div>
+      </div>
+      <div class="p-3">
+        <div class="text-xs text-gray-600 mb-1.5 uppercase tracking-wider">R:R</div>
+        <div id="sig-rr" class="text-sm font-black text-yellow-300 sig-dash">—</div>
+      </div>
+      <div class="p-3">
+        <div class="text-xs text-gray-600 mb-1.5 uppercase tracking-wider">Size</div>
+        <div id="sig-size" class="text-sm font-black text-white sig-dash">—</div>
+      </div>
+    </div>
+
+    <!-- Row 3: Instrument, Invalidation, Bottom Line -->
+    <div class="border-t border-gray-800 px-4 py-3 text-xs space-y-1">
+      <div class="flex items-start gap-2">
+        <span class="text-gray-600 w-24 flex-none">Instrument</span>
+        <span id="sig-instrument" class="text-gray-300 sig-dash">—</span>
+      </div>
+      <div class="flex items-start gap-2">
+        <span class="text-gray-600 w-24 flex-none">Invalidation</span>
+        <span id="sig-invalidation" class="text-gray-400 sig-dash">—</span>
+      </div>
+      <div class="flex items-start gap-2 mt-1">
+        <span class="text-gray-600 w-24 flex-none">Bottom Line</span>
+        <p id="sig-bottom-line" class="text-gray-500 italic leading-snug sig-dash">Waiting for analysis…</p>
+      </div>
+    </div>
+
+  </div>
+  <!-- end signal terminal -->
+
+  <!-- ── MTF strip (appears when TV data ready) ──────────────────────────── -->
+  <div id="mtf-strip" class="hidden flex flex-wrap items-center gap-3 mb-5
+       bg-gray-900 border border-gray-800 rounded-xl px-4 py-3">
+    <div class="flex items-center gap-2">
+      <span class="text-xs text-gray-600 uppercase tracking-widest">Daily</span>
+      <span id="daily-badge" class="px-2 py-0.5 rounded text-xs font-bold badge-neut">—</span>
+      <span id="daily-zone"  class="text-xs text-gray-500"></span>
+    </div>
+    <div class="w-px h-4 bg-gray-700"></div>
+    <div id="confluence-strip" class="hidden flex items-center gap-2">
+      <span class="text-xs text-gray-600 uppercase tracking-widest">Confluence</span>
+      <span id="conf-badge" class="px-2 py-0.5 rounded text-xs font-bold bg-yellow-900 text-yellow-300">0 zones</span>
+      <span id="conf-best"  class="text-xs text-gray-500"></span>
+    </div>
+    <div id="trigger-chip" class="hidden flex items-center gap-2">
+      <div class="w-px h-4 bg-gray-700"></div>
+      <span class="text-xs text-gray-600 uppercase tracking-widest">1h Trigger</span>
+      <span id="trigger-badge" class="px-2 py-0.5 rounded text-xs font-bold badge-neut">—</span>
+      <span id="trigger-detail" class="text-xs text-gray-500"></span>
+    </div>
+  </div>
+
+  <!-- ── Charts ───────────────────────────────────────────────────────────── -->
+  <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-4">
+    <div class="bg-gray-900 rounded-xl p-3">
+      <div class="flex items-center gap-2 mb-2">
+        <span class="text-xs font-bold text-blue-400">🔷 HARMONIC (HAV)</span>
+        <span id="harmonic-chart-label" class="text-xs text-gray-600 truncate"></span>
+      </div>
+      <div id="chart-harmonic" class="chart-wrap">
+        <div class="flex items-center justify-center h-full text-gray-700 text-xs select-none">Waiting for TV data…</div>
+      </div>
+    </div>
+    <div class="bg-gray-900 rounded-xl p-3">
+      <div class="flex items-center gap-2 mb-2">
+        <span class="text-xs font-bold text-purple-400">🧠 SMART MONEY CONCEPTS</span>
+        <span id="smc-chart-label" class="text-xs text-gray-600 truncate"></span>
+      </div>
+      <div id="chart-smc" class="chart-wrap">
+        <div class="flex items-center justify-center h-full text-gray-700 text-xs select-none">Waiting for TV data…</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ── 1h Entry Trigger chart ──────────────────────────────────────────── -->
+  <div id="trigger-section" class="hidden mb-4 bg-gray-900 rounded-xl p-3">
+    <div class="flex items-center gap-3 mb-2">
+      <span class="text-xs font-bold text-yellow-400">⚡ ENTRY TRIGGER (1h)</span>
+      <span id="trigger-status-label" class="px-2 py-0.5 rounded text-xs font-bold badge-neut">—</span>
+      <span id="trigger-best-detail" class="text-xs text-gray-500"></span>
+    </div>
+    <div id="chart-trigger" class="chart-wrap" style="height:220px;">
+      <div class="flex items-center justify-center h-full text-gray-700 text-xs">Waiting…</div>
+    </div>
+  </div>
+
+  <!-- ── Analysis details (collapsible) ──────────────────────────────────── -->
+  <details id="analysis-details" class="mb-4">
+    <summary class="flex items-center gap-2 px-3 py-2 bg-gray-900 rounded-xl border border-gray-800 text-xs text-gray-500 hover:text-gray-300 select-none mb-3">
+      <span id="analysis-chevron" class="transition-transform">▶</span>
+      <span>Analysis Details</span>
+      <span id="analysis-badge" class="ml-1 text-gray-700">— waiting for agents</span>
+    </summary>
+
+    <!-- Agent verdict cards -->
+    <div class="grid grid-cols-1 lg:grid-cols-3 gap-4 mb-4">
+      <div id="options-card" class="bg-gray-900 rounded-xl p-4 hidden">
+        <div class="flex items-center justify-between mb-3">
+          <span class="text-xs font-bold text-yellow-400">📊 OPTIONS FLOW</span>
+          <span id="options-badge" class="px-1.5 py-0.5 rounded text-xs font-bold badge-neut">—</span>
+        </div>
+        <div id="options-out"></div>
+      </div>
+      <div id="harmonic-agent-card" class="bg-gray-900 rounded-xl p-4 hidden">
+        <div class="flex items-center justify-between mb-3">
+          <span class="text-xs font-bold text-blue-400">🔷 HARMONIC</span>
+          <span id="harmonic-agent-badge" class="px-1.5 py-0.5 rounded text-xs font-bold badge-neut">—</span>
+        </div>
+        <div id="harmonic-out"></div>
+      </div>
+      <div id="smc-agent-card" class="bg-gray-900 rounded-xl p-4 hidden">
+        <div class="flex items-center justify-between mb-3">
+          <span class="text-xs font-bold text-purple-400">🧠 SMC ANALYST</span>
+          <span id="smc-agent-badge" class="px-1.5 py-0.5 rounded text-xs font-bold badge-neut">—</span>
+        </div>
+        <div id="smc-out"></div>
+      </div>
+    </div>
+
+    <!-- Risk frame -->
+    <div id="risk-card" class="bg-gray-900 rounded-xl p-4 mb-4 hidden">
+      <div class="text-xs font-bold text-orange-400 mb-3">⚖️ RISK FRAME</div>
+      <div id="risk-out"></div>
+    </div>
+
+    <!-- Full trade plan -->
+    <div id="final-card" class="bg-gray-900 border border-gray-800 rounded-xl p-5 hidden">
+      <div class="flex items-center justify-between mb-3">
+        <span class="text-xs font-bold text-green-400">📋 FULL TRADE PLAN</span>
+      </div>
+      <div id="final-out" class="prose text-sm"></div>
+    </div>
+
+  </details>
+
+  <!-- ── Event log ─────────────────────────────────────────────────────────── -->
+  <div>
+    <button onclick="toggleLog()"
+      class="text-xs text-gray-700 hover:text-gray-500">▼ event log</button>
+    <div id="log-wrap" class="hidden mt-1">
+      <pre id="log" class="bg-gray-900 rounded p-3 text-xs text-gray-600 max-h-36 overflow-y-auto"></pre>
+    </div>
+  </div>
+
+<script>
+// ── Bootstrap ─────────────────────────────────────────────────────────────────
+document.getElementById('date').value = new Date().toISOString().slice(0,10);
+
+fetch('/api/health').then(r=>r.json()).then(h=>{
+  const dot = document.getElementById('health-dot');
+  const ok  = h.openai_key_present || h.anthropic_key_present;
+  dot.className = `w-2 h-2 rounded-full ${ok?'bg-green-500':'bg-yellow-500'}`;
+  dot.title = ok ? 'LLM key present' : 'No LLM key — crew will fail';
+}).catch(()=>{});
+
+document.getElementById('analysis-details').addEventListener('toggle', function() {
+  document.getElementById('analysis-chevron').style.transform =
+    this.open ? 'rotate(90deg)' : '';
+});
+
+const TASK_AGENT = {
+  options_flow_task: 'options',
+  harmonic_task:     'harmonic',
+  smc_task:          'smc',
+  risk_task:         'risk',
+  synthesis_task:    'chief',
+};
+
+let finalText  = '';
+let signalJSON = null;
+let charts     = {};
+
+// ── Utilities ─────────────────────────────────────────────────────────────────
+function setStage(id, cls) {
+  const el = document.getElementById(`stage-${id}`);
+  if (el) el.className = `stage stage-${cls}`;
+}
+function log(msg) {
+  const el = document.getElementById('log');
+  el.textContent += msg + '\n';
+  el.scrollTop = el.scrollHeight;
+}
+function setStatus(msg) { document.getElementById('status').textContent = msg; }
+function renderMd(id, md) {
+  const el = document.getElementById(id);
+  if (el) el.innerHTML = marked.parse(md || '');
+}
+function toggleLog() { document.getElementById('log-wrap').classList.toggle('hidden'); }
+function copyFinal()  { if (finalText) navigator.clipboard.writeText(finalText).catch(()=>{}); }
+function downloadFinal() {
+  if (!finalText) return;
+  const t = document.getElementById('ticker').value.toUpperCase();
+  const b = new Blob([finalText], {type:'text/markdown'});
+  const a = document.createElement('a'); a.href = URL.createObjectURL(b);
+  a.download = `trade_plan_4h_${t}.md`; a.click();
+}
+function copySignalJSON() {
+  if (!signalJSON) return;
+  navigator.clipboard.writeText(JSON.stringify(signalJSON, null, 2)).catch(()=>{});
+}
+
+// ── Agent card rendering ──────────────────────────────────────────────────────
+function escHtml(s) {
+  return String(s)
+    .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+function parseBullets(raw) {
+  const bullets = [];
+  for (const ln of raw.split('\n')) {
+    const m = ln.match(/^\s*[-*•]\s+(.+)/);
+    if (m) bullets.push(m[1].trim());
+  }
+  return bullets;
+}
+
+function renderAgentCard(taskName, raw) {
+  const bullets = parseBullets(raw);
+  const dir = detectDir(raw);
+  const borderCls = dir==='BULLISH'?'border-green-700': dir==='BEARISH'?'border-red-700':'border-gray-700';
+  const sigCls    = dir==='BULLISH'?'text-green-400':   dir==='BEARISH'?'text-red-400':'text-gray-400';
+
+  // Find the agent's "bottom line" bullet by known patterns
+  let signalIdx = -1;
+  if (taskName === 'harmonic_task') {
+    signalIdx = bullets.findIndex(b => /HAV\s*(?:SIGNALS?|:\s*(?:NO|BULLISH|BEARISH))/i.test(b));
+  } else if (taskName === 'smc_task') {
+    signalIdx = bullets.findIndex(b => /SMC\s*(?:SIGNALS?|:\s*(?:NO|NEUTRAL|BULLISH|BEARISH))/i.test(b));
+  } else if (taskName === 'options_flow_task') {
+    // Last bullet is the 4h implication
+    signalIdx = bullets.findIndex(b => /likely\s*to\s*(?:push|pin|fade)|4h\s*impl/i.test(b));
+    if (signalIdx === -1) signalIdx = 0; // fallback: first line is bias
+  } else if (taskName === 'risk_task') {
+    // Skip reasons or R:R line
+    signalIdx = bullets.findIndex(b => /skip|reasons?\s*to\s*skip|R[:\s]?R/i.test(b));
+  }
+
+  const signalBullet = signalIdx >= 0 ? bullets[signalIdx] : (bullets[bullets.length-1] || '');
+  const factBullets  = bullets
+    .filter((_, i) => i !== signalIdx)
+    .slice(0, taskName === 'risk_task' ? 5 : 4);
+
+  const sigHtml = signalBullet ? `
+    <div class="border-l-2 ${borderCls} pl-2 mb-3">
+      <p class="text-xs ${sigCls} font-semibold leading-snug">${escHtml(signalBullet)}</p>
+    </div>` : '';
+
+  const factsHtml = factBullets.length ? `
+    <ul class="space-y-1.5 mb-3">
+      ${factBullets.map(b => `
+        <li class="flex gap-2 text-xs leading-snug">
+          <span class="flex-none text-gray-700 select-none mt-0.5">·</span>
+          <span class="text-gray-400">${escHtml(b)}</span>
+        </li>`).join('')}
+    </ul>` : '';
+
+  return `${sigHtml}${factsHtml}
+    <details>
+      <summary class="text-xs text-gray-700 hover:text-gray-500 cursor-pointer select-none mt-1">▼ full output</summary>
+      <div class="prose text-xs mt-2 max-h-72 overflow-y-auto border-t border-gray-800 pt-2">${marked.parse(raw)}</div>
+    </details>`;
+}
+
+// ── Directional bias helpers ──────────────────────────────────────────────────
+function detectDir(text) {
+  if (!text) return 'NEUTRAL';
+  const t = text.toUpperCase();
+  const b = ((t.match(/\b(BULL|BULLISH|LONG|BUY)\b/g))||[]).length;
+  const s = ((t.match(/\b(BEAR|BEARISH|SHORT|SELL)\b/g))||[]).length;
+  if (b > s) return 'BULLISH';
+  if (s > b) return 'BEARISH';
+  return 'NEUTRAL';
+}
+function badgeClass(dir) {
+  return dir==='BULLISH'?'badge-bull': dir==='BEARISH'?'badge-bear':'badge-neut';
+}
+function badgeText(dir) {
+  return dir==='BULLISH'?'▲ BULL': dir==='BEARISH'?'▼ BEAR':'— NEUT';
+}
+function setAgentBadge(id, text) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const dir = detectDir(text);
+  el.className = `px-1.5 py-0.5 rounded text-xs font-bold ${badgeClass(dir)}`;
+  el.textContent = badgeText(dir);
+}
+
+// ── Signal terminal ───────────────────────────────────────────────────────────
+const TMAP = {
+  CONFIRMED: ['✓ CONFIRMED', 'bg-green-900 text-green-300'],
+  ACTIVE:    ['◎ IN ZONE',   'bg-yellow-900 text-yellow-300'],
+  PENDING:   ['○ PENDING',   'bg-gray-800 text-gray-400'],
+  MISSED:    ['✗ MISSED',    'bg-red-900 text-red-400'],
+  HOLD:      ['⏸ HOLD',      'bg-orange-900 text-orange-300'],
+  NO_ZONE:   ['— NO ZONE',   'bg-gray-800 text-gray-500'],
+};
+
+function _p(v, decimals=2) {
+  if (v == null) return '—';
+  return '$' + Number(v).toLocaleString('en-US', {minimumFractionDigits:decimals, maximumFractionDigits:decimals});
+}
+
+function showSignal(sig) {
+  signalJSON = sig;
+  const dir = sig.direction;          // LONG | SHORT | NONE
+  const c   = sig.conviction || 0;
+  const ex  = sig.execution  || {};
+
+  // LED
+  const led = document.getElementById('sig-led');
+  led.className = `w-2 h-2 rounded-full transition-colors ${
+    dir==='LONG'?'bg-green-500': dir==='SHORT'?'bg-red-500':'bg-gray-500'
+  }`;
+
+  // Direction block coloring
+  const block = document.getElementById('sig-dir-block');
+  block.className = `flex-none flex flex-col items-center justify-center px-8 py-6 min-w-[140px] transition-colors ${
+    dir==='LONG'  ? 'bg-green-950' :
+    dir==='SHORT' ? 'bg-red-950'   : 'bg-gray-800'
+  }`;
+
+  const dirIcon = document.getElementById('sig-dir-icon');
+  const dirLbl  = document.getElementById('sig-dir-label');
+  dirIcon.classList.remove('sig-dash');
+  dirLbl.classList.remove('sig-dash');
+
+  if (dir === 'LONG') {
+    dirIcon.className = 'text-3xl font-black leading-none mb-2 text-green-400';
+    dirIcon.textContent = '▲';
+    dirLbl.className  = 'text-sm font-black text-green-400 tracking-widest';
+    dirLbl.textContent = 'LONG';
+  } else if (dir === 'SHORT') {
+    dirIcon.className = 'text-3xl font-black leading-none mb-2 text-red-400';
+    dirIcon.textContent = '▼';
+    dirLbl.className  = 'text-sm font-black text-red-400 tracking-widest';
+    dirLbl.textContent = 'SHORT';
+  } else {
+    dirIcon.className = 'text-3xl font-black leading-none mb-2 text-gray-500';
+    dirIcon.textContent = '—';
+    dirLbl.className  = 'text-sm font-black text-gray-500 tracking-widest';
+    dirLbl.textContent = 'STAND ASIDE';
+  }
+
+  const mtfEl = document.getElementById('sig-mtf-label');
+  mtfEl.textContent = sig.mtf_alignment === 'WITH_TREND' ? 'with-trend' :
+                      sig.mtf_alignment === 'COUNTER_TREND' ? 'counter-trend' : '';
+  mtfEl.className = `text-xs mt-1 ${sig.mtf_alignment==='WITH_TREND'?'text-green-700':
+                                    sig.mtf_alignment==='COUNTER_TREND'?'text-orange-700':'text-gray-700'}`;
+
+  // Conviction dots
+  const dotColor = dir==='LONG'?'bg-green-400': dir==='SHORT'?'bg-red-400':'bg-gray-500';
+  const dotsEl = document.getElementById('sig-dots');
+  dotsEl.innerHTML = '';
+  for (let i = 1; i <= 5; i++) {
+    const d = document.createElement('div');
+    d.className = `w-3 h-3 rounded-full ${i<=c ? dotColor : 'bg-gray-800 border border-gray-700'}`;
+    dotsEl.appendChild(d);
+  }
+  const convText = document.getElementById('sig-conv-text');
+  convText.classList.remove('sig-dash');
+  convText.textContent = `${c}/5`;
+  convText.className = `text-xs font-bold ${c>=4?'text-white':c>=2?'text-gray-400':'text-gray-600'}`;
+
+  // Trigger badge
+  const [ttext, tcls] = TMAP[sig.trigger_status] || ['—', 'badge-neut'];
+  const tb = document.getElementById('sig-trig-badge');
+  tb.classList.remove('sig-dash');
+  tb.textContent = ttext;
+  tb.className = `px-2 py-0.5 rounded text-xs font-bold flex-none ${tcls}`;
+  const td = document.getElementById('sig-trig-detail');
+  td.textContent = ex.trigger || '';
+
+  // Header
+  document.getElementById('sig-ticker-hdr').textContent = sig.ticker || '—';
+  document.getElementById('sig-ticker-hdr').className = 'text-xs font-black text-white';
+  if (sig.price && sig.price !== 'N/A') {
+    document.getElementById('sig-price-hdr').textContent = '$' + sig.price;
+  }
+
+  // Execution numbers
+  const patchField = (id, val, cls) => {
+    const el = document.getElementById(id);
+    el.classList.remove('sig-dash');
+    el.className = el.className.replace('sig-dash','');
+    if (cls) el.className = cls;
+    el.textContent = val;
+  };
+
+  const entryLow  = ex.entry_low;
+  const entryHigh = ex.entry_high;
+  let entryStr = entryLow != null ? _p(entryLow) : '—';
+  if (entryHigh != null && Math.abs(entryHigh - entryLow) > 0.01)
+    entryStr = `${_p(entryLow)}–${Number(entryHigh).toFixed(2)}`;
+  document.getElementById('sig-entry').classList.remove('sig-dash');
+  document.getElementById('sig-entry').textContent = entryStr;
+
+  document.getElementById('sig-stop').classList.remove('sig-dash');
+  document.getElementById('sig-stop').textContent = ex.stop != null ? _p(ex.stop) : '—';
+
+  document.getElementById('sig-t1').classList.remove('sig-dash');
+  document.getElementById('sig-t1').textContent = ex.t1 != null ? _p(ex.t1) : '—';
+
+  document.getElementById('sig-t2').classList.remove('sig-dash');
+  document.getElementById('sig-t2').textContent = ex.t2 != null ? _p(ex.t2) : 'N/A';
+
+  document.getElementById('sig-rr').classList.remove('sig-dash');
+  document.getElementById('sig-rr').textContent = ex.rr_t1 != null ? `${ex.rr_t1}:1` : '—';
+
+  document.getElementById('sig-size').classList.remove('sig-dash');
+  document.getElementById('sig-size').textContent = ex.size_pct != null ? `${ex.size_pct}%` : '—';
+
+  // Instrument / Invalidation / Bottom Line
+  const setInfo = (id, val) => {
+    const el = document.getElementById(id);
+    el.classList.remove('sig-dash');
+    el.textContent = val || '—';
+  };
+  setInfo('sig-instrument', ex.instrument);
+  setInfo('sig-invalidation', sig.invalidation);
+  setInfo('sig-bottom-line', sig.bottom_line);
+
+  // Remove waiting state
+  document.getElementById('sig-terminal').classList.remove('sig-waiting');
+
+  // Enable buttons
+  document.getElementById('copy-json-btn').disabled = false;
+  document.getElementById('copy-md-btn').disabled = !finalText;
+  document.getElementById('dl-md-btn').disabled = !finalText;
+
+  // Open analysis details automatically
+  document.getElementById('analysis-details').open = true;
+}
+
+function resetSignal() {
+  signalJSON = null;
+  document.getElementById('sig-terminal').classList.add('sig-waiting');
+  document.getElementById('sig-led').className = 'w-2 h-2 rounded-full bg-gray-600 transition-colors';
+  document.getElementById('sig-dir-block').className =
+    'flex-none flex flex-col items-center justify-center px-8 py-6 bg-gray-800 min-w-[140px] transition-colors';
+  document.getElementById('sig-dir-icon').className = 'text-3xl font-black leading-none mb-2 text-gray-700 sig-dash';
+  document.getElementById('sig-dir-icon').textContent = '—';
+  document.getElementById('sig-dir-label').className = 'text-xs font-bold text-gray-600 tracking-widest sig-dash';
+  document.getElementById('sig-dir-label').textContent = 'WAITING';
+  document.getElementById('sig-mtf-label').textContent = '';
+
+  document.getElementById('sig-dots').innerHTML = '';
+  const convText = document.getElementById('sig-conv-text');
+  convText.className = 'text-xs text-gray-600 sig-dash'; convText.textContent = '—';
+
+  const tb = document.getElementById('sig-trig-badge');
+  tb.className = 'px-2 py-0.5 rounded text-xs font-bold badge-neut flex-none sig-dash';
+  tb.textContent = '—';
+  document.getElementById('sig-trig-detail').textContent = '';
+
+  document.getElementById('sig-ticker-hdr').textContent = '—';
+  document.getElementById('sig-ticker-hdr').className = 'text-xs font-black text-gray-600';
+  document.getElementById('sig-price-hdr').textContent = '';
+
+  ['sig-entry','sig-stop','sig-t1','sig-t2','sig-rr','sig-size',
+   'sig-instrument','sig-invalidation'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) { el.textContent = '—'; el.classList.add('sig-dash'); }
+  });
+  const bl = document.getElementById('sig-bottom-line');
+  if (bl) { bl.textContent = 'Waiting for analysis…'; bl.classList.add('sig-dash'); }
+
+  document.getElementById('copy-json-btn').disabled = true;
+  document.getElementById('copy-md-btn').disabled = true;
+  document.getElementById('dl-md-btn').disabled = true;
+}
+
+// ── Chart building ────────────────────────────────────────────────────────────
+const CHART_BASE = {
+  layout: {
+    background: {type:'solid', color:'#0f172a'},
+    textColor: '#6b7280',
+    fontSize: 11,
+  },
+  grid: { vertLines:{color:'#1e293b'}, horzLines:{color:'#1e293b'} },
+  timeScale: { borderColor:'#334155', timeVisible:true, secondsVisible:false },
+  rightPriceScale: { borderColor:'#334155' },
+  crosshair: { mode: 1 },
+};
+
+function buildChart(containerId, cd) {
+  const wrap = document.getElementById(containerId);
+  if (!wrap || !cd || !cd.bars || !cd.bars.length) return null;
+
+  wrap.innerHTML = '';
+  const W = wrap.offsetWidth || 640;
+  const H = containerId === 'chart-trigger' ? 220 : 270;
+
+  const chart  = LightweightCharts.createChart(wrap, {...CHART_BASE, width:W, height:H});
+  const series = chart.addCandlestickSeries({
+    upColor:'#26a69a', downColor:'#ef5350',
+    borderUpColor:'#26a69a', borderDownColor:'#ef5350',
+    wickUpColor:'#26a69a', wickDownColor:'#ef5350',
+  });
+  series.setData(cd.bars.map(b => ({
+    time:b.time, open:b.open, high:b.high, low:b.low, close:b.close,
+    color:b.color, wickColor:b.wickColor, borderColor:b.borderColor,
+  })));
+
+  if (cd.markers && cd.markers.length) {
+    series.setMarkers(cd.markers.map(m => ({
+      time:m.time, position:m.position, color:m.color,
+      shape:m.shape, text:m.text, size:m.size||1,
+    })));
+  }
+
+  (cd.price_lines||[]).forEach(pl => {
+    series.createPriceLine({
+      price:pl.price, color:pl.color,
+      lineWidth:pl.width||1, lineStyle:pl.style||0,
+      axisLabelVisible:true, title:pl.label||'',
+    });
+  });
+
+  chart.timeScale().fitContent();
+
+  const overlay = document.createElement('canvas');
+  overlay.className = 'chart-canvas-overlay';
+  overlay.width = W; overlay.height = H;
+  wrap.appendChild(overlay);
+
+  const inst = {chart, series, overlay, data:cd};
+  const redraw = () => drawZones(inst);
+  requestAnimationFrame(redraw);
+  chart.timeScale().subscribeVisibleTimeRangeChange(redraw);
+  chart.subscribeCrosshairMove(redraw);
+  return inst;
+}
+
+function drawZones(inst) {
+  const {overlay, chart, series, data} = inst;
+  const ctx = overlay.getContext('2d');
+  ctx.clearRect(0, 0, overlay.width, overlay.height);
+  const W = overlay.width;
+  const ts = chart.timeScale();
+
+  const zones = [];
+
+  (data.zones||[]).forEach(z => zones.push({
+    top:z.top, bot:z.bottom, from:z.from_time,
+    fill:z.color||'rgba(128,128,128,0.15)',
+    stroke:z.border_color||'rgba(128,128,128,0.4)',
+    label:z.label||'', lw:1,
+  }));
+
+  (data.prz_zones||[]).forEach(z => zones.push({
+    top:z.top, bot:z.bot, from:z.d_time,
+    fill:  z.bullish?'rgba(38,166,154,0.12)':'rgba(239,83,80,0.12)',
+    stroke:z.bullish?'rgba(38,166,154,0.55)':'rgba(239,83,80,0.55)',
+    label:z.pattern||'PRZ', lw:1,
+  }));
+
+  (inst.confluenceZones||[]).forEach(z => zones.push({
+    top:z.high, bot:z.low, from:z.from_time||0,
+    fill:z.color||'rgba(255,235,59,0.22)',
+    stroke:z.border_color||'#ffeb3b',
+    label:z.label||'CONF', lw:2,
+  }));
+
+  if (!zones.length) return;
+  zones.forEach(z => {
+    try {
+      const y1 = series.priceToCoordinate(z.top);
+      const y2 = series.priceToCoordinate(z.bot);
+      if (y1===null||y2===null) return;
+      let x1 = ts.timeToCoordinate(z.from);
+      if (x1===null) x1 = 0;
+      const top=Math.min(y1,y2), bot=Math.max(y1,y2);
+      const left=Math.max(0,x1), right=W;
+      if (bot-top<0.5||right<=left) return;
+      ctx.fillStyle=z.fill;
+      ctx.fillRect(left, top, right-left, bot-top);
+      ctx.strokeStyle=z.stroke; ctx.lineWidth=z.lw||1;
+      ctx.beginPath();
+      ctx.moveTo(left,top); ctx.lineTo(right,top);
+      ctx.moveTo(left,bot); ctx.lineTo(right,bot);
+      ctx.stroke();
+      if (z.label&&right-left>32) {
+        ctx.fillStyle=z.stroke;
+        ctx.font=`${z.lw>1?'bold ':''}9px monospace`;
+        ctx.fillText(z.label, left+3, top+9);
+      }
+    } catch(_){}
+  });
+}
+
+// ── Run ───────────────────────────────────────────────────────────────────────
+async function startRun() {
+  const ticker = document.getElementById('ticker').value.toUpperCase().trim();
+  const date   = document.getElementById('date').value;
+  if (!ticker||!date) { alert('Fill ticker and date'); return; }
+
+  finalText = '';
+  charts    = {};
+
+  resetSignal();
+
+  // Hide sections
+  ['options-card','harmonic-agent-card','smc-agent-card','risk-card','final-card',
+   'mtf-strip','trigger-section'].forEach(id =>
+    document.getElementById(id)?.classList.add('hidden'));
+  ['confluence-strip','trigger-chip'].forEach(id =>
+    document.getElementById(id)?.classList.add('hidden'));
+
+  document.getElementById('trigger-badge').className = 'px-2 py-0.5 rounded text-xs font-bold badge-neut';
+  document.getElementById('trigger-badge').textContent = '—';
+  document.getElementById('trigger-detail').textContent = '';
+  document.getElementById('analysis-badge').textContent = '— waiting for agents';
+  document.getElementById('analysis-details').open = false;
+
+  ['tv','options','harmonic','smc','risk','chief'].forEach(id => setStage(id,'idle'));
+
+  ['chart-harmonic','chart-smc'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.innerHTML =
+      '<div class="flex items-center justify-center h-full text-gray-700 text-xs">Waiting for TV data…</div>';
+  });
+  document.getElementById('harmonic-chart-label').textContent = '';
+  document.getElementById('smc-chart-label').textContent = '';
+  document.getElementById('log').textContent = '';
+  document.getElementById('run-btn').disabled = true;
+
+  const resp = await fetch('/api/run', {
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({topic:ticker, current_date:date}),
+  });
+
+  const reader = resp.body.getReader();
+  const dec    = new TextDecoder();
+  let buf = '';
+  while (true) {
+    const {done, value} = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, {stream:true});
+    const parts = buf.split('\n\n');
+    buf = parts.pop();
+    for (const part of parts) {
+      if (!part.startsWith('event:')) continue;
+      const lines  = part.split('\n');
+      const evType = lines[0].replace('event: ','').trim();
+      const data   = JSON.parse(lines.slice(1).join('\n').replace(/^data: /,''));
+      handleEvent(evType, data);
+    }
+  }
+  document.getElementById('run-btn').disabled = false;
+}
+
+// ── Event handler ─────────────────────────────────────────────────────────────
+function handleEvent(type, data) {
+  log(`[${type}] ${JSON.stringify(data).slice(0,140)}`);
+
+  switch (type) {
+
+    case 'tv_phase':
+      setStage('tv','running');
+      setStatus(`TV: ${data.step||''}`);
+      break;
+
+    case 'tv_price':
+      setStatus(`${data.ticker} @ $${data.price} (4h)`);
+      // Pre-populate header with price while agents run
+      document.getElementById('sig-ticker-hdr').textContent = data.ticker;
+      document.getElementById('sig-ticker-hdr').className = 'text-xs font-black text-white';
+      document.getElementById('sig-price-hdr').textContent = '$' + data.price;
+      break;
+
+    case 'tv_brief_ready': {
+      const k  = data.key;
+      const cd = data.chart_data;
+      if (cd && cd.bars && cd.bars.length) {
+        const inst = buildChart(`chart-${k}`, cd);
+        if (inst) charts[k] = inst;
+        const lbl = document.getElementById(`${k}-chart-label`);
+        if (lbl && cd.summary) {
+          const s = cd.summary;
+          lbl.textContent = k==='harmonic'
+            ? (s.latest_pattern
+                ? `${s.latest_pattern} · ${s.latest_bullish?'Bull':'Bear'} · score ${s.latest_score}`
+                : 'No confirmed pattern')
+            : `${s.signal||''} · ${s.zone||''} · ${s.active_ob_count||0} OBs · ${s.active_fvg_count||0} FVGs`;
+        }
+      }
+      break;
+    }
+
+    case 'daily_brief_ready': {
+      const st  = data.swing_trend;
+      const dir = st===1?'BULLISH': st===-1?'BEARISH':'NEUTRAL';
+      const badge = document.getElementById('daily-badge');
+      if (badge) {
+        badge.className = `px-2 py-0.5 rounded text-xs font-bold ${badgeClass(dir)}`;
+        badge.textContent = badgeText(dir);
+      }
+      const zone = document.getElementById('daily-zone');
+      if (zone) zone.textContent = data.zone||'';
+      document.getElementById('mtf-strip')?.classList.remove('hidden');
+      break;
+    }
+
+    case 'confluence_ready': {
+      const n    = data.zone_count||0;
+      const best = data.best_zone;
+      document.getElementById('confluence-strip')?.classList.remove('hidden');
+      const cb = document.getElementById('conf-badge');
+      if (cb) {
+        if (n===0) {
+          cb.textContent='No overlap';
+          cb.className='px-2 py-0.5 rounded text-xs font-bold bg-gray-800 text-gray-500';
+        } else {
+          const aligned = (data.zones||[]).filter(z=>z.aligned).length;
+          cb.textContent=`${aligned} aligned / ${n}`;
+          cb.className=`px-2 py-0.5 rounded text-xs font-bold ${
+            aligned>0?'bg-yellow-900 text-yellow-300':'bg-gray-800 text-gray-400'}`;
+        }
+      }
+      const cb2 = document.getElementById('conf-best');
+      if (cb2&&best&&best.aligned)
+        cb2.textContent=`${best.type} $${best.low.toFixed(2)}–$${best.high.toFixed(2)} [${best.quality}]`;
+      const cZones = (data.zones||[]).filter(z=>z.aligned);
+      if (cZones.length) {
+        ['harmonic','smc'].forEach(k => {
+          const inst=charts[k]; if (!inst) return;
+          inst.confluenceZones=cZones; drawZones(inst);
+        });
+      }
+      break;
+    }
+
+    case 'trigger_ready': {
+      const [ttext, tcls] = TMAP[data.status]||['—','badge-neut'];
+      const tb = document.getElementById('trigger-badge');
+      if (tb) { tb.textContent=ttext; tb.className=`px-2 py-0.5 rounded text-xs font-bold ${tcls}`; }
+      document.getElementById('trigger-chip')?.classList.remove('hidden');
+      if (data.best_trigger) {
+        const bt=data.best_trigger;
+        document.getElementById('trigger-detail').textContent=
+          `${bt.type||''} $${(bt.price||0).toFixed(2)}`;
+      }
+      const cd = data.chart_data;
+      if (cd && cd.bars && cd.bars.length) {
+        document.getElementById('trigger-section').classList.remove('hidden');
+        const inst = buildChart('chart-trigger', cd);
+        if (inst) charts['trigger']=inst;
+        const sl=document.getElementById('trigger-status-label');
+        if (sl) { sl.textContent=ttext; sl.className=`px-2 py-0.5 rounded text-xs font-bold ${tcls}`; }
+        if (data.best_trigger) {
+          const bt=data.best_trigger;
+          document.getElementById('trigger-best-detail').textContent=
+            `${bt.type||''} @ $${(bt.price||0).toFixed(2)}`;
+        }
+      }
+      break;
+    }
+
+    case 'mcp_connecting':
+      setStatus('Connecting to UW MCP…');
+      break;
+
+    case 'mcp_connected':
+      setStage('tv','done');
+      setStatus(`UW MCP ready (${data.tool_count} tools)`);
+      break;
+
+    case 'started':
+      setStatus(`Crew running → ${data.topic}`);
+      break;
+
+    case 'task_started': {
+      const ag = TASK_AGENT[data.task];
+      if (ag) setStage(ag,'running');
+      break;
+    }
+
+    case 'task_complete': {
+      const raw = data.raw||'';
+      if (data.task==='options_flow_task') {
+        document.getElementById('options-card').classList.remove('hidden');
+        document.getElementById('options-out').innerHTML = renderAgentCard('options_flow_task', raw);
+        setAgentBadge('options-badge', raw);
+        setStage('options','done');
+      } else if (data.task==='harmonic_task') {
+        document.getElementById('harmonic-agent-card').classList.remove('hidden');
+        document.getElementById('harmonic-out').innerHTML = renderAgentCard('harmonic_task', raw);
+        setAgentBadge('harmonic-agent-badge', raw);
+        setStage('harmonic','done');
+      } else if (data.task==='smc_task') {
+        document.getElementById('smc-agent-card').classList.remove('hidden');
+        document.getElementById('smc-out').innerHTML = renderAgentCard('smc_task', raw);
+        setAgentBadge('smc-agent-badge', raw);
+        setStage('smc','done');
+      } else if (data.task==='risk_task') {
+        document.getElementById('risk-card').classList.remove('hidden');
+        document.getElementById('risk-out').innerHTML = renderAgentCard('risk_task', raw);
+        setStage('risk','done');
+      } else if (data.task==='synthesis_task') {
+        setStage('chief','done');
+      }
+      // Update analysis badge
+      const done = ['options_flow_task','harmonic_task','smc_task','risk_task','synthesis_task']
+        .filter(t => document.getElementById(
+          t==='risk_task'?'risk-card':
+          t==='synthesis_task'?'final-card':
+          t.replace('_flow_task','-card').replace('_task','-agent-card')
+        )?.classList.contains('hidden')===false).length;
+      if (done > 0)
+        document.getElementById('analysis-badge').textContent = `${done}/5 agents complete`;
+      break;
+    }
+
+    case 'final':
+      finalText = data.raw||'';
+      document.getElementById('final-card').classList.remove('hidden');
+      renderMd('final-out', finalText);
+      document.getElementById('copy-md-btn').disabled = false;
+      document.getElementById('dl-md-btn').disabled   = false;
+      setStatus('Done.');
+      break;
+
+    case 'signal_ready':
+      if (data.signal) showSignal(data.signal);
+      document.getElementById('analysis-badge').textContent = '5/5 agents complete';
+      break;
+
+    case 'done':
+      document.getElementById('run-btn').disabled = false;
+      break;
+
+    case 'tv_error':
+    case 'error':
+      setStatus(`Error: ${data.error||data.where||''}`);
+      if (data.task) { const ag=TASK_AGENT[data.task]; if (ag) setStage(ag,'error'); }
+      break;
+  }
+}
+</script>
+</body>
+</html>

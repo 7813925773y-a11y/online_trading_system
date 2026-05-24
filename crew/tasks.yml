@@ -1,0 +1,263 @@
+# 4h Trading Desk — task graph
+#
+#   options_flow_task  ─┐
+#   harmonic_task      ─┤  async_execution: true  (run in parallel)
+#   smc_task           ─┘
+#            │
+#            ▼
+#       risk_task          (sync; blocks on all 3)
+#            │
+#            ▼
+#     synthesis_task  →  trade_plan_4h.md
+#
+# Wall-clock ≈ max(options, harmonic, smc) + risk + synthesis
+#
+# Variables required at kickoff:
+#   topic             — ticker, e.g. "NVDA"
+#   current_date      — ISO date, e.g. "2026-05-24"
+#   price             — current price from TV quote (string)
+#   harmonic_brief    — pre-formatted HAV brief (from tv_data.py)
+#   smc_brief         — pre-formatted SMC brief (from tv_data.py)
+#   daily_brief          — daily (1D) SMC bias brief (from tv_data.py)
+#   confluence_brief     — harmonic PRZ ∩ SMC zone overlaps (from tv_data.py)
+#   entry_trigger_brief  — 1h entry trigger status (from tv_data.py)
+
+options_flow_task:
+  description: >
+    Analyze TODAY'S OPTIONS POSITIONING on ${topic} for the 4h chart
+    context as of {current_date}. Current price: ~${price}.
+
+    Use the Unusual Whales tools. Run in this order (parallelise where
+    the API allows):
+      1. get_upcoming_earnings — flag if within 2 sessions.
+      2. get_market_tide — is the broad tape risk-on or risk-off?
+      3. get_option_trades on {topic} (min_premium=25000, min_size=150).
+         Focus on same-day (0DTE) and next-session flows. Identify the
+         1–3 most important flow events. Quote strike/expiry/premium/side.
+      4. get_greek_exposure_by_ticker — GEX sign and magnitude.
+      5. get_greek_exposure_by_strike — locate dominant gamma wall(s).
+      6. get_max_pain — nearest expiry max-pain price.
+      7. get_dark_pool_trades — nearest significant dark-pool print level.
+      8. get_open_interest_changes — label any same-session OI as UNCONFIRMED.
+
+    Framing for 4h: which gamma wall is nearest above/below ${price}?
+    Does the tape suggest an immediate push to that wall, or a pin/fade?
+  expected_output: >
+    Markdown section titled "## Options Flow Verdict" containing:
+    - One-line directional bias + confidence (low/medium/high)
+    - Top 1–3 flow events (strike/expiry/premium/side)
+    - GEX regime + nearest gamma walls (above and below ${price})
+    - Max pain + nearest dark-pool level
+    - 4h implication: "price likely to [push to / pin at / fade from] $X"
+    - Caveats (earnings, unconfirmed OI, data gaps)
+    Max ~250 words.
+  agent: options_flow_analyst
+  async_execution: true
+
+harmonic_task:
+  description: >
+    Analyze the HAV (Harmonic Auto-Validator) brief for ${topic} on the
+    4h chart as of {current_date}. Current price: ~${price}.
+
+    The brief is:
+    {harmonic_brief}
+
+    Using your harmonic pattern methodology, answer:
+    1. Are there confirmed patterns (score ≥ 6)?  List type, direction,
+       score, AB=CD status.
+    2. For each: PRZ zone ($low – $high)? Is price approaching / inside /
+       through the PRZ?
+    3. What does the score and AB=CD status imply about entry quality?
+    4. If no confirmed patterns: state that HAV has no signal on 4h.
+    5. BOTTOM LINE: direction + specific PRZ entry zone, or "HAV: NO SIGNAL".
+  expected_output: >
+    Markdown section titled "## Harmonic Verdict" containing:
+    - Summary of confirmed patterns (or "No confirmed harmonic patterns on 4h")
+    - Per pattern: type, direction, score, AB=CD, PRZ zone, price relationship
+    - Entry implication (limit at PRZ, wait for rejection, or skip)
+    - "HAV SIGNALS: <Bullish/Bearish> entry at PRZ $X–$Y" or "HAV: NO SIGNAL"
+    Max ~200 words.
+  agent: harmonic_analyst
+  async_execution: true
+
+smc_task:
+  description: >
+    Analyze the Smart Money Concepts (SMC) brief for ${topic} on the 4h
+    chart as of {current_date}. Current price: ~${price}.
+
+    The brief is:
+    {smc_brief}
+
+    Using the SMC framework, answer:
+    1. What is the swing trend and internal trend? Are they aligned or
+       diverging? Divergence = weaker signal.
+    2. What was the most recent structure event (BOS or CHoCH), and what
+       does it imply for the immediate direction?
+    3. Which active order blocks are most relevant? Is price near any?
+       (Bullish OBs below = demand; bearish OBs above = supply.)
+    4. Are there active FVGs within likely 4h reach? Direction?
+    5. Is price in a Premium, Discount, or Equilibrium zone?
+       (Discount for longs, Premium for shorts.)
+    6. What are the Strong/Weak High and Low levels? Which serves as stop?
+    7. BOTTOM LINE: SMC directional bias and best entry zone for 4h trade.
+  expected_output: >
+    Markdown section titled "## SMC Verdict — Smart Money Concepts" containing:
+    - Swing + internal trend status (aligned / diverging)
+    - Most recent structure event + implication (continuation or reversal)
+    - Active OBs most relevant to the 4h trade (price, bias, distance)
+    - Active FVGs within 4h reach
+    - Premium / Discount / Equilibrium zone + entry implication
+    - Strong/Weak High and Low as stop/target anchors
+    - "SMC SIGNALS: <Bullish/Bearish>, entry zone $X–$Y, stop below/above $Z"
+      or "SMC: NO SIGNAL / NEUTRAL"
+    Max ~250 words.
+  agent: smart_money_analyst
+  async_execution: true
+
+risk_task:
+  description: >
+    Using the three analyst verdicts on ${topic} (4h chart, as of
+    {current_date}, current price ~${price}) — options flow, harmonic,
+    SMC — construct a concrete risk frame.
+
+    DAILY BIAS CONTEXT (higher timeframe filter):
+    {daily_brief}
+
+    ZONE CONFLUENCE (harmonic PRZ ∩ SMC zones):
+    {confluence_brief}
+
+    Stop selection rules (pick the MOST CONSERVATIVE candidate):
+      (a) SMC structural invalidation: below the CHoCH level or the
+          bullish OB low (for longs); above bearish OB high (for shorts).
+      (b) Harmonic PRZ outer edge — if price is inside a PRZ, the far
+          edge of the PRZ is the invalidation.
+      (c) Nearest wrong-side gamma wall from the options analyst — if
+          closer than (a) and (b), prefer it.
+    State which candidate you selected and why.
+
+    Target selection:
+      T1: nearest of (SMC OB top/FVG fill, Harmonic PRZ mid, next gamma wall).
+          If a PRIMARY CONFLUENCE ZONE exists (from confluence_brief), use
+          its midpoint as T1 anchor.
+      T2: Harmonic PRZ far edge or next SMC structural high/low.
+          If 4h trade is COUNTER to daily trend, omit T2 — take full profit at T1.
+
+    MTF adjustment: If daily bias opposes 4h direction, flag as
+    "COUNTER-TREND" and recommend 50% normal size.
+
+    If analysts disagree on direction: recommend SKIP or half-size, state why.
+    If earnings within 2 sessions: flag binary risk and recommend skip or
+    size reduction.
+    All prices in dollars, never percent for stops/targets.
+  expected_output: >
+    Markdown section titled "## Risk Frame" containing:
+    - Daily bias alignment: WITH-TREND or COUNTER-TREND (one line)
+    - Confluence zone (if any): price range and quality
+    - Entry zone ($X – $Y) with lens justification
+    - Stop / invalidation ($X) + which candidate was selected and why
+    - Target 1 ($X) + supporting lens
+    - Target 2 ($X) + supporting lens (or "omitted — counter-trend")
+    - R:R at Target 1
+    - Suggested max loss as % of account
+    - Position sizing rule of thumb (with MTF adjustment if counter-trend)
+    - Reasons to SKIP (bullet list; "none" if no reason)
+    Max ~320 words.
+  agent: risk_manager
+  context:
+    - options_flow_task
+    - harmonic_task
+    - smc_task
+
+synthesis_task:
+  description: >
+    Synthesize the three analyst verdicts and the risk frame into ONE
+    concise 4h trading recommendation on ${topic} (as of {current_date},
+    current price ~${price}).
+
+    DAILY BIAS (mandatory MTF filter — apply FIRST):
+    {daily_brief}
+
+    ZONE CONFLUENCE (harmonic PRZ ∩ SMC zones):
+    {confluence_brief}
+
+    ENTRY TRIGGER (1h confirmation — read this LAST, it overrides Bottom Line timing):
+    {entry_trigger_brief}
+
+    STEP 1 — Apply daily filter:
+      Determine whether the 4h signal is WITH-TREND or COUNTER-TREND vs the daily.
+      Label it clearly. Counter-trend: cap conviction at 3/5.
+
+    STEP 2 — Confluence count across three 4h lenses:
+      - [OPTIONS]: bullish / bearish / neutral
+      - [HARMONIC]: bullish / bearish / no signal
+      - [SMC]: bullish / bearish / neutral
+      List specific confluences (≥2 pointing to the same price zone or direction).
+
+    STEP 3 — Check zone confluence:
+      If confluence_brief shows a direction-aligned PRIMARY CONFLUENCE ZONE,
+      note it and use it as the primary entry zone. This adds +1 to conviction.
+
+    STEP 4 — Assign conviction using this rubric:
+      Start at 0:
+        +2  all 3 lenses agree on direction
+        +1  2 of 3 agree (third neutral)
+        +1  direction-aligned PRZ ∩ OB/FVG confluence zone exists
+        +1  4h is WITH daily trend
+        -1  4h is COUNTER to daily trend (hard cap 3/5 total)
+        -2  analysts disagree on direction → 1/5 or "Stand aside"
+      Deduct for hard skip-reasons in risk frame.
+
+    STEP 5 — Check entry trigger timing:
+      Read entry_trigger_brief.
+      - CONFIRMED: proceed to execution normally.
+      - ACTIVE / PENDING: Bottom Line MUST end with "(WAIT — trigger pending)".
+        Execution section must say "HOLD — do not enter yet."
+      - MISSED: deduct 1 from conviction; note zone is broken.
+      - NO_ZONE: note that lower-TF confirmation is unavailable.
+
+    STEP 6 — Write the recommendation with EXACTLY these 9 sections:
+
+    1. "## Trade Recommendation — ${topic} (4h)"
+    2. "### Bottom Line" — ONE sentence: direction + instrument +
+       conviction (X/5) + MTF alignment (with-trend / counter-trend).
+       Append "(WAIT — trigger pending)" if trigger is not CONFIRMED.
+       If no edge: "Stand aside."
+    3. "### Confluences" — bullets tagged by lens.
+       Must include one [DAILY] line and one [CONFLUENCE] line if applicable.
+       E.g.: "[DAILY + SMC + OPTIONS] Bullish: daily uptrend + CHoCH up + call sweep"
+              "[CONFLUENCE] Bat PRZ ∩ Swing OB at $X–$Y — primary entry zone"
+    4. "### Setup in 3 Bullets"
+          - [OPTIONS] strongest single UW fact
+          - [CHART]   strongest chart fact (lead with confluence zone if it exists)
+          - [RISK]    the one risk fact defining the R:R
+    5. "### Execution" — structured as:
+       - Trigger: <status> — <what exactly must happen before entering>
+         E.g.: "CONFIRMED — 1h Bullish CHoCH at $491.50"
+               "PENDING — wait for 1h Bullish CHoCH inside $490–$495 zone; set alert at $495"
+               "HOLD — do not enter until trigger fires"
+       - Entry: $X (only valid once trigger fires)
+       - Stop: $X
+       - T1: $X | T2: $X (or "N/A — counter-trend" for T2)
+       - R:R: X:1 at T1
+       - Size: X% of account
+       - Instrument: shares / near-dated call / put
+    6. "### Invalidation" — ONE sentence: exact price or event that kills thesis
+    7. "### Divergences & What Would Change The View"
+    8. "### Catalysts" — earnings, macro prints, expirations in the horizon
+
+    Style: tight, decisive. Write for a trader with 30 seconds. $ prefix tickers.
+  expected_output: >
+    Markdown following the exact 9-section structure above.
+    Max ~700 words. Conviction cap 3/5 for counter-trend setups.
+    Conviction 5/5 only when all 3 lenses align + with daily trend +
+    confluence zone + trigger CONFIRMED + no skip-reasons.
+    If ≥2 analysts say "no signal", Bottom Line must be "Stand aside."
+    If trigger is PENDING or ACTIVE, Bottom Line must end "(WAIT — trigger pending)"
+    and Execution must begin with "HOLD — do not enter yet."
+  agent: chief_strategist
+  context:
+    - options_flow_task
+    - harmonic_task
+    - smc_task
+    - risk_task
+  output_file: trade_plan_4h.md
